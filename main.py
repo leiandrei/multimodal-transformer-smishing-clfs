@@ -11,7 +11,11 @@ from sklearn.utils.class_weight import compute_class_weight
 from tensorflow.keras.preprocessing.text import Tokenizer
 from src.encoder import MultimodalTransformerClassifier
 from src.evaluation import (
+    calibrate_oof_probabilities,
     evaluate_classification,
+    evaluate_confidence_thresholds,
+    evaluate_probability_calibration,
+    plot_confidence_analysis,
     plot_confusion_matrix,
     plot_decision_boundary,
     plot_roc_and_pr_curves,
@@ -196,7 +200,7 @@ def run_stratified_group_cv(
     max_vocab: int = 10000,
     fusion_dim: int = 32,
     random_state: int = 42
-) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame, List[Tuple[np.ndarray, np.ndarray]]]:
     try:
         splits = get_cv_splits(df, n_splits=n_splits, random_state=random_state)
         n_samples = len(df)
@@ -271,19 +275,20 @@ def run_stratified_group_cv(
         print("\n=== Overall Out-Of-Fold (OOF) Classification Report ===")
         evaluate_classification(y_all, oof_probs, threshold=0.5)
 
-        return oof_probs, oof_embeddings, summary_df
+        return oof_probs, oof_embeddings, summary_df, splits
     except Exception as exc:
         raise RuntimeError(f"StratifiedGroupKFold execution failed: {exc}") from exc
 
 
 def main() -> None:
+    thresholds = (0.50, 0.75, 0.95)
     df, available_features = load_and_clean_data(
         "data/modeling_data.csv",
         ENGINEERED_FEATURES,
     )
     y_all = df["target"].to_numpy()
 
-    oof_probs, oof_embeddings, summary_df = run_stratified_group_cv(
+    oof_probs, oof_embeddings, summary_df, splits = run_stratified_group_cv(
         df=df,
         feature_cols=available_features,
         n_splits=5,
@@ -293,16 +298,44 @@ def main() -> None:
         random_state=42,
     )
 
+    calibrated_oof_probs = calibrate_oof_probabilities(splits, oof_probs, y_all)
+
+    evaluate_probability_calibration(y_all, oof_probs, label="Raw OOF Probabilities")
+    evaluate_probability_calibration(
+        y_all, calibrated_oof_probs, label="Platt-Calibrated OOF Probabilities"
+    )
+
+    raw_threshold_df = evaluate_confidence_thresholds(
+        y_all, oof_probs, thresholds=thresholds, label="Raw OOF Probabilities"
+    )
+    cal_threshold_df = evaluate_confidence_thresholds(
+        y_all,
+        calibrated_oof_probs,
+        thresholds=thresholds,
+        label="Platt-Calibrated OOF Probabilities",
+    )
+
     summary_df.to_csv("artifacts/cv_fold_metrics.csv", index=False)
-    oof_preds = (oof_probs >= 0.5).astype(int)
+    raw_threshold_df.to_csv("artifacts/raw_threshold_confidence.csv", index=False)
+    cal_threshold_df.to_csv("artifacts/calibrated_threshold_confidence.csv", index=False)
+
+    plot_confidence_analysis(
+        y_all,
+        oof_probs,
+        calibrated_oof_probs,
+        thresholds=thresholds,
+        output_path="artifacts/oof_confidence_analysis.png",
+    )
+    oof_preds = (calibrated_oof_probs >= 0.50).astype(int)
     plot_confusion_matrix(y_all, oof_preds, output_path="artifacts/oof_confusion_matrix.png")
-    plot_roc_and_pr_curves(y_all, oof_probs, output_path="artifacts/oof_roc_pr_curves.png")
+    plot_roc_and_pr_curves(
+        y_all, calibrated_oof_probs, output_path="artifacts/oof_roc_pr_curves.png"
+    )
     plot_decision_boundary(
         oof_embeddings,
         y_all,
         output_path="artifacts/oof_decision_boundary.png",
     )
-
 
 if __name__ == "__main__":
     main()
